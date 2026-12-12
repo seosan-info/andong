@@ -270,6 +270,7 @@ G_LABEL = OrderedDict(
         ("fit_golf", "골프·스크린골프"),
         ("fit_martial", "태권도·무예"),
         ("fit_billiard", "당구장"),
+        ("fit_ball", "구기·풋살"),
         ("park_play", "근린공원·놀이터"),
         ("park_kids", "키즈카페·실내놀이터"),
         ("park_season", "계절 운영"),
@@ -1602,7 +1603,35 @@ def _table_cells(headers, rows):
     return "\n".join(out)
 
 
-def _routes_sections(bus):
+def _city_stop_counts(routes_json) -> dict:
+    """routes.json(노선번호별 운행 방면·정류장)에서 노선번호 → 정류장 수."""
+    out = {}
+    if not isinstance(routes_json, dict):
+        return out
+    for r in (routes_json.get("routes") or []):
+        if not isinstance(r, dict):
+            continue
+        no = str(r.get("no") or "")
+        if not no or no in out:
+            continue
+        n = sum(len(c.get("stops") or []) for c in (r.get("cs") or []) if isinstance(c, dict))
+        if n:
+            out[no] = n
+    return out
+
+
+def _city_has_times(bus) -> bool:
+    """시내버스 자료에 첫차·막차 시각이 실제로 들어 있는지."""
+    if not isinstance(bus, dict):
+        return False
+    for key in ("routes", "city", "city_routes"):
+        v = bus.get(key)
+        if isinstance(v, list) and any(isinstance(x, dict) and (x.get("first") or x.get("last")) for x in v):
+            return True
+    return False
+
+
+def _routes_sections(bus, routes_json=None):
     """사이트마다 다른 bus 자료 구조를 공통 섹션 목록으로 바꾼다."""
     secs = []  # (제목, 설명, html)
     if not isinstance(bus, dict):
@@ -1746,26 +1775,41 @@ def _routes_sections(bus):
             secs.append((f"{region} 시내버스 노선", "", _table(
                 ["노선", "구분", "기점", "종점", "첫차", "막차"],
                 [[r.get("no"), r.get("tp"), r.get("start"), r.get("end"), r.get("first"), r.get("last")] for r in arr])))
-    # E-2) 충주) routes 가 목록 [{no, tp, dirs[], first, last}] — 노선별 운행 방면·운행 시각
+    # E-2) 충주형) routes 가 목록 [{no, tp, dirs[], first, last}] — 노선별 운행 방면·운행 시각
+    #   첫차·막차 시각이 자료에 없으면(안동 등) 운행 시각 칸을 만들지 않고 정류장 수로 대신한다.
     if isinstance(routes, list):
         lst = [x for x in routes if isinstance(x, dict)]
         if lst:
+            has_times = _city_has_times({"routes": lst})
+            stop_cnt = _city_stop_counts(routes_json)
             rows = []
             for r in lst:
                 dirs = r.get("dirs")
                 dir_txt = " / ".join(str(d) for d in dirs) if isinstance(dirs, list) else (dirs or "")
-                first, last = r.get("first"), r.get("last")
-                if first and last and first != last:
-                    span = f'<span class="nw">{esc(first)}~{esc(last)}</span>'
+                no_cell = f'<span class="nw">{esc(r.get("no"))}</span>'
+                if has_times:
+                    first, last = r.get("first"), r.get("last")
+                    if first and last and first != last:
+                        span = f'<span class="nw">{esc(first)}~{esc(last)}</span>'
+                    else:
+                        span = f'<span class="nw">{esc(first or last or "")}</span>'
+                    rows.append([no_cell, esc(dir_txt), span])
                 else:
-                    span = f'<span class="nw">{esc(first or last or "")}</span>'
-                rows.append([f'<span class="nw">{esc(r.get("no"))}</span>', esc(dir_txt), span])
+                    n = stop_cnt.get(str(r.get("no") or ""))
+                    rows.append([no_cell, esc(dir_txt),
+                                 f'<span class="nw">{fmt(n)}개</span>' if n else "정류장 수 확인 안내"])
             kinds = {r.get("tp") for r in lst if r.get("tp")}
-            note = "첫차·막차는 기점 출발 기준입니다. 출발 시각은 교통 상황에 따라 달라질 수 있습니다."
+            if has_times:
+                head = ["노선", "운행 방면", "운행 시각"]
+                note = "첫차·막차는 기점 출발 기준입니다. 출발 시각은 교통 상황에 따라 달라질 수 있습니다."
+            else:
+                head = ["노선", "운행 방면", "정류장 수"]
+                note = ("첫차·막차 시각은 공개 자료에 없어 싣지 않았습니다. 정류장 수는 그 노선이 지나는 정류장을 모두 센 값"
+                        "(국가대중교통정보센터 TAGO 기준)이고, 노선별 정류장 순서는 아래 목록에 있습니다. "
+                        "출발 시각은 정류장 안내나 카카오맵 실시간 버스 위치에서 확인하세요.")
             if len(kinds) == 1:
                 note = f"전 노선 {next(iter(kinds))}입니다. " + note
-            secs.append((f"시내버스 노선 {fmt(len(lst))}개", note,
-                         _table_cells(["노선", "운행 방면", "운행 시각"], rows)))
+            secs.append((f"시내버스 노선 {fmt(len(lst))}개", note, _table_cells(head, rows)))
     cc = [x for x in (bus.get("city_codes") or []) if isinstance(x, dict)]
     if cc:
         secs.append(("시내버스 운영 정보", "", _table(
@@ -1872,13 +1916,20 @@ def _terminal_train_sections(data) -> list:
 
 def build_bus_page(site: Site, tabs: list):
     path = "guide/bus/"
-    secs = (_routes_sections(site.bus) + routes_json_sections(site.routes_json)
+    secs = (_routes_sections(site.bus, site.routes_json) + routes_json_sections(site.routes_json)
             + _terminal_train_sections(site.data))
-    title = f"{site.label} 버스 시간표 — 시내버스 실시간 도착·첫차 막차·시외버스 요금 | {site.label} 생활정보"
-    desc = (f"{site.label} 시내버스 시간표와 실시간 도착, 첫차·막차, 시외·고속버스 행선지별 출발 시각과 요금을 정리했습니다. "
-            f"버스 탈 때 바로 찾아볼 수 있게 표로 옮겼습니다.")
+    if _city_has_times(site.bus):
+        title = f"{site.label} 버스 시간표 — 시내버스 실시간 도착·첫차 막차·시외버스 요금 | {site.label} 생활정보"
+        desc = (f"{site.label} 시내버스 시간표와 실시간 도착, 첫차·막차, 시외·고속버스 행선지별 출발 시각과 요금을 정리했습니다. "
+                f"버스 탈 때 바로 찾아볼 수 있게 표로 옮겼습니다.")
+        lead = f"{site.label}에서 타는 시내버스 노선과 정류장, 시외·고속버스 시간표입니다. 노선·경유지·첫차·막차·요금을 표로 정리했습니다."
+    else:
+        title = (f"{site.label} 버스 노선·정류장 안내 — 시내버스 노선도·시외버스 출발 시각·요금 | {site.label} 생활정보")
+        desc = (f"{site.label} 시내버스 노선과 운행 방면·정류장 수, 시외·고속·공항버스 행선지별 출발 시각과 요금을 표로 정리했습니다. "
+                f"노선별 정류장 순서까지 한 페이지에 모았습니다.")
+        lead = (f"{site.label}에서 타는 시내버스 노선·운행 방면·정류장과, 시외·고속·공항버스 출발 시각·요금입니다. "
+                f"시내버스 첫차·막차 시각은 공개 자료에 없어 정류장 수로 대신했습니다.")
     h1 = f"{site.label} 버스노선표 — 시내버스·시외버스 시간표"
-    lead = f"{site.label}에서 타는 시내버스 노선과 정류장, 시외·고속버스 시간표입니다. 노선·경유지·첫차·막차·요금을 표로 정리했습니다."
     body = []
     for t, note, html in secs:
         body.append(f"<h2>{esc(t)}</h2>")
